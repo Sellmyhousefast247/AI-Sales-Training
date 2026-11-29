@@ -3,6 +3,7 @@ import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { pullGoHighLevelCalls } from "@/lib/integrations/ghl-pull";
 import { processCallMedia } from "@/lib/integrations/ingest";
 import type { IntegrationRow } from "@/lib/integrations/types";
+import { MAX_AUTO_SCORING_ATTEMPTS } from "@/lib/scoring/run-scoring";
 
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
@@ -74,6 +75,10 @@ async function run(req: NextRequest) {
       .select("id")
       .eq("transcript_status", "ready")
       .in("scoring_status", ["pending", "failed", "scoring"])
+      // Calls that exhausted their automatic attempts are left for a manual
+      // re-score; without this the oldest one is retried (and billed) on
+      // every run and starves every other stuck call behind it.
+      .lt("scoring_attempts", MAX_AUTO_SCORING_ATTEMPTS)
       .order("created_at", { ascending: true })
       .limit(1);
     // Priority 2: audio not yet transcribed (e.g. "awaiting WAVV audio").

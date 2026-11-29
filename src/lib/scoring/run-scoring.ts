@@ -9,6 +9,15 @@ export interface RunScoringOptions {
   actorUserId?: string | null;
 }
 
+/**
+ * Automated (cron / webhook / jobs) scoring gives up on a call after this many
+ * attempts. Every attempt bills Anthropic whether or not a scorecard is saved,
+ * and the retry jobs run every 5 minutes, so an uncapped call that keeps
+ * failing is re-billed ~288 times a day (Nov 27-28: one stuck call cost ~$45).
+ * A user-triggered score from the call page is never capped and resets the count.
+ */
+export const MAX_AUTO_SCORING_ATTEMPTS = 3;
+
 export type RunScoringResult =
   | { ok: true; scorecard_id: string; status: "scored"; skipped?: boolean; final_score?: number; total_score?: number; tier_before?: number; tier_after?: number }
   | { ok: false; code: "not_found" | "no_transcript" | "scoring_failed" | "internal"; message: string };
@@ -30,6 +39,7 @@ export async function runScoringForCall(
     .from("calls")
     .select(`
       id, company_id, rep_id, call_datetime, call_type, lead_source, seller_name,
+      scoring_attempts,
       reps:rep_id (full_name),
       companies:company_id (name),
       transcripts:transcripts!transcripts_call_id_fkey (content)
@@ -69,7 +79,6 @@ export async function runScoringForCall(
     }
   }
 
-  await admin.from("calls").update({ scoring_status: "scoring" }).eq("id", callId);
   // NOTE: the previous scorecard (if any) stays is_current until the NEW one is
   // safely inserted — a failed re-score must never leave the call score-less.
   const markFailed = async () => {
@@ -83,6 +92,29 @@ export async function runScoringForCall(
     // A failed re-score of an already-scored call keeps its old score.
     await admin.from("calls").update({ scoring_status: still ? "scored" : "failed" }).eq("id", callId);
   };
+
+  // Attempt cap. Automated runs (no acting user) stop after
+  // MAX_AUTO_SCORING_ATTEMPTS; a user-triggered score always runs and starts a
+  // fresh count. The attempt is recorded BEFORE the model call, and if it
+  // cannot be recorded we do not call the model — an unrecorded attempt is
+  // exactly how a failing call gets retried (and billed) forever.
+  const priorAttempts = Number((call as any).scoring_attempts ?? 0);
+  const automated = actorUserId == null;
+  if (automated && priorAttempts >= MAX_AUTO_SCORING_ATTEMPTS) {
+    await markFailed();
+    return {
+      ok: false,
+      code: "scoring_failed",
+      message: `Auto-scoring stopped after ${priorAttempts} failed attempts — re-score this call manually from the call page`,
+    };
+  }
+  const { error: claimErr } = await admin
+    .from("calls")
+    .update({ scoring_status: "scoring", scoring_attempts: automated ? priorAttempts + 1 : 1 })
+    .eq("id", callId);
+  if (claimErr) {
+    return { ok: false, code: "internal", message: `Could not record scoring attempt: ${claimErr.message}` };
+  }
 
   const { data: settings } = await admin
     .from("company_settings")
@@ -119,6 +151,7 @@ export async function runScoringForCall(
       sellerName: call.seller_name,
       transcript,
       scriptContent: settings?.script_content ?? null,
+      priorAttempts,
     });
   } catch (err: any) {
     await markFailed();

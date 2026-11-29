@@ -28,6 +28,12 @@ export interface ScoreCallInput {
   transcript: string;
   scriptContent?: string | null;
   presetOverrides?: string | null;
+  /**
+   * How many scoring attempts this call has already had. A retry skips the
+   * deterministic temperature-0 pass: it would reproduce the earlier failed
+   * output verbatim (and bill for it again).
+   */
+  priorAttempts?: number;
 }
 
 export interface ScoreCallResult {
@@ -183,17 +189,29 @@ export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult>
   // than the escaped-string form, keeping a single pass well under the 300s
   // function limit). The second pass only differs by temperature, as a fallback
   // for the rare transient parse miss.
-  const passes: Array<{ temperature: number; nudge: boolean }> = [
-    { temperature: 0, nudge: true },
-    { temperature: 0.6, nudge: true },
-  ];
+  //
+  // A call that already had a scoring attempt skips the temperature-0 pass
+  // entirely. When a slow first pass (>PASS_BUDGET_MS) fails, the second pass
+  // is skipped and the retry job re-runs the call in a fresh invocation — and
+  // at temperature 0 that fresh run produced the identical failing output
+  // every time (Nov 27-28: same call re-scored every 5 minutes for 30 hours).
+  const isRetry = (input.priorAttempts ?? 0) > 0;
+  const passes: Array<{ temperature: number; nudge: boolean }> = isRetry
+    ? [
+        { temperature: 0.6, nudge: true },
+        { temperature: 0.6, nudge: true },
+      ]
+    : [
+        { temperature: 0, nudge: true },
+        { temperature: 0.6, nudge: true },
+      ];
   // Time budget: the Vercel function (and the cron piggyback) is capped at
   // 300s. A long transcript (40+ min) can take 2-4 min per pass, so a second
   // pass after a slow failed first pass would blow the cap and strand the call
   // at "scoring" with nothing recorded. If the first pass used most of the
   // budget, fail fast instead — the retry job picks the call up again in a
-  // fresh invocation (with a different sampling seed), which is strictly
-  // better than a silent timeout.
+  // fresh invocation (at temperature 0.6, see isRetry above), which is
+  // strictly better than a silent timeout.
   const started = Date.now();
   const PASS_BUDGET_MS = Number(process.env.SCORING_SECOND_PASS_CUTOFF_MS ?? 130_000);
   let lastErr: unknown;

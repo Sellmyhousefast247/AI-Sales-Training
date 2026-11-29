@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { processCallMedia } from "@/lib/integrations/ingest";
+import { MAX_AUTO_SCORING_ATTEMPTS } from "@/lib/scoring/run-scoring";
 
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
@@ -38,8 +39,8 @@ async function run(req: NextRequest) {
     .or(
       `and(transcript_status.in.(pending,failed),recording_path.not.is.null),` +
         `and(transcript_status.eq.transcribing,recording_path.not.is.null,updated_at.lt.${staleCutoff}),` +
-        `and(transcript_status.eq.ready,scoring_status.in.(pending,failed)),` +
-        `and(transcript_status.eq.ready,scoring_status.eq.scoring,updated_at.lt.${staleCutoff})`
+        `and(transcript_status.eq.ready,scoring_status.in.(pending,failed),scoring_attempts.lt.${MAX_AUTO_SCORING_ATTEMPTS}),` +
+        `and(transcript_status.eq.ready,scoring_status.eq.scoring,scoring_attempts.lt.${MAX_AUTO_SCORING_ATTEMPTS},updated_at.lt.${staleCutoff})`
     )
     .order("created_at", { ascending: true })
     .limit(batchSize);
