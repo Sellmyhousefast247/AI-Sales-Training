@@ -56,6 +56,37 @@ function estimateCost(model: string, input: number, output: number) {
   return (input / 1_000_000) * p.input + (output / 1_000_000) * p.output;
 }
 
+/**
+ * Best-effort JSON repair for model output: escapes raw control characters
+ * that appear INSIDE quoted strings and strips trailing commas, then parses.
+ * Returns undefined when the text still isn't valid JSON (e.g. truncated).
+ */
+function lenientJsonParse(text: string): unknown {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (const ch of text) {
+    if (inStr) {
+      if (esc) { out += ch; esc = false; continue; }
+      if (ch === "\\") { out += ch; esc = true; continue; }
+      if (ch === '"') { inStr = false; out += ch; continue; }
+      if (ch === "\n") { out += "\\n"; continue; }
+      if (ch === "\r") { continue; }
+      if (ch === "\t") { out += "\\t"; continue; }
+      out += ch;
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  out = out.replace(/,\s*([}\]])/g, "$1");
+  try {
+    return JSON.parse(out);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult> {
   const userMessage = buildUserMessage(input);
 
@@ -143,7 +174,10 @@ export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult>
           try {
             return deepUnwrap(JSON.parse(s));
           } catch {
-            return val;
+            // Common model defects: raw newlines/tabs inside quoted strings,
+            // trailing commas. Repair and retry before giving up.
+            const repaired = lenientJsonParse(s);
+            return repaired === undefined ? val : deepUnwrap(repaired);
           }
         }
         return val;
@@ -158,7 +192,13 @@ export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult>
       }
       return val;
     };
-    const coerced = deepUnwrap(toolUse.input) as Record<string, unknown>;
+    let coerced = deepUnwrap(toolUse.input) as Record<string, unknown>;
+    // Long calls occasionally come back with the ENTIRE scorecard nested
+    // inside step_scores (as an object or a JSON string). Hoist it.
+    const nested = coerced.step_scores as any;
+    if (nested && typeof nested === "object" && !Array.isArray(nested) && "step_scores" in nested) {
+      coerced = { ...coerced, ...nested };
+    }
     const validated = scorecardOutputSchema.safeParse(coerced);
     if (!validated.success) {
       // Surface WHAT the model sent for the failing field(s) so a repeat
@@ -233,7 +273,7 @@ export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult>
     if (i > 0 && Date.now() - started > PASS_BUDGET_MS) {
       throw new Error(
         `scoring pass ${i} skipped — ${Math.round((Date.now() - started) / 1000)}s already used; ` +
-          `will retry in a fresh run (${String((lastErr as any)?.message ?? lastErr).slice(0, 160)})`
+          `will retry in a fresh run (${String((lastErr as any)?.message ?? lastErr).slice(0, 1200)})`
       );
     }
     try {
