@@ -159,7 +159,21 @@ export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult>
       return val;
     };
     const coerced = deepUnwrap(toolUse.input) as Record<string, unknown>;
-    const parsed = scorecardOutputSchema.parse(coerced);
+    const validated = scorecardOutputSchema.safeParse(coerced);
+    if (!validated.success) {
+      // Surface WHAT the model sent for the failing field(s) so a repeat
+      // failure on a long call is diagnosable from the error alone.
+      const detail = validated.error.issues.slice(0, 3).map((iss) => {
+        const key = String(iss.path[0] ?? "");
+        const v = (coerced as any)[key];
+        const sample = typeof v === "string" ? v.slice(0, 600) : JSON.stringify(v)?.slice(0, 600);
+        return `${iss.path.join(".")}: ${iss.message}; type=${typeof v}; len=${typeof v === "string" ? v.length : "n/a"}; sample=${sample}`;
+      });
+      throw new Error(
+        `scorecard validation failed (stop_reason=${resp.stop_reason}, out_tokens=${resp.usage?.output_tokens}) :: ${detail.join(" || ")}`
+      );
+    }
+    const parsed = validated.data;
 
     // Authoritative recompute of total + final from individual step scores.
     // The model is instructed to return them but we never trust derived math.
