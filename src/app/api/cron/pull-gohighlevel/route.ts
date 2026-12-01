@@ -85,15 +85,20 @@ async function run(req: NextRequest) {
     // Only when nothing needs scoring — this arm mostly fails while the WAVV
     // key is dead, and it must never starve the scoring rescue above.
     if (!stuck || stuck.length === 0) {
+      // "transcribing" is included for rows older than 45 min — a run killed
+      // at the 300s cap mid-Deepgram used to strand them in that state forever.
+      const staleIso = new Date(Date.now() - 45 * 60_000).toISOString();
       stuck = (
         await admin
           .from("calls")
-          .select("id")
-          .in("transcript_status", ["pending", "failed"])
+          .select("id, transcript_status, updated_at, created_at")
+          .in("transcript_status", ["pending", "failed", "transcribing"])
           .not("recording_path", "is", null)
           .order("created_at", { ascending: false })
-          .limit(1)
-      ).data;
+          .limit(5)
+      ).data?.filter(
+        (c: any) => c.transcript_status !== "transcribing" || (c.updated_at ?? c.created_at) < staleIso
+      ).slice(0, 1) ?? null;
     }
     for (const c of stuck ?? []) {
       try {
