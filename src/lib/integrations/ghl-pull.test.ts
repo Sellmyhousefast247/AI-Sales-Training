@@ -36,6 +36,35 @@ describe("messageToCandidate", () => {
     ).toBeNull();
   });
 
+  it("ignores GHL-native dials nobody answered (no-answer/failed/busy/canceled)", () => {
+    for (const status of ["no-answer", "failed", "busy", "canceled", "voicemail"]) {
+      expect(
+        messageToCandidate(conv, {
+          id: `msg_${status}`,
+          messageType: "TYPE_CALL",
+          direction: "outbound",
+          status,
+          source: "app",
+          dateAdded: "2026-12-01T20:35:00.000Z",
+          userId: "user_9",
+          meta: { call: { status } },
+        })
+      ).toBeNull();
+    }
+    // A completed GHL-native call keeps its duration from meta.call.duration.
+    const ok = messageToCandidate(conv, {
+      id: "msg_done",
+      messageType: "TYPE_CALL",
+      direction: "outbound",
+      status: "completed",
+      source: "app",
+      dateAdded: "2026-12-01T20:35:00.000Z",
+      userId: "user_9",
+      meta: { call: { duration: 1234, status: "completed" } },
+    });
+    expect(ok?.durationSec).toBe(1234);
+  });
+
   it("keeps calls with unknown status and missing duration", () => {
     const cand = messageToCandidate(conv, { id: "msg_4", messageType: "TYPE_CALL" });
     expect(cand).not.toBeNull();

@@ -23,14 +23,24 @@ export async function resolveRep(
   const cleaned = hints.map((h) => h.trim()).filter(Boolean);
 
   if (cleaned.length > 0) {
-    // 1) explicit alias mapping
+    // 1) explicit alias mapping — emails are stored lowercased, so match both
+    // spellings; hints are ordered most-specific first (dialing user before
+    // the contact's assigned user), so honour that order on multi-hit.
+    const lookup = [...new Set([...cleaned, ...cleaned.map((h) => h.toLowerCase())])];
     const { data: aliases } = await admin
       .from("rep_aliases")
       .select("alias, rep_id")
       .eq("company_id", companyId)
       .eq("provider", integration.provider)
-      .in("alias", cleaned);
-    if (aliases && aliases.length > 0) return aliases[0].rep_id;
+      .in("alias", lookup);
+    if (aliases && aliases.length > 0) {
+      const byAlias = new Map(aliases.map((a: any) => [String(a.alias).toLowerCase(), a.rep_id as string]));
+      for (const h of cleaned) {
+        const hit = byAlias.get(h.toLowerCase());
+        if (hit) return hit;
+      }
+      return aliases[0].rep_id;
+    }
 
     // 2) match hint against the rep's linked user email
     const emails = cleaned.filter((h) => h.includes("@")).map((e) => e.toLowerCase());

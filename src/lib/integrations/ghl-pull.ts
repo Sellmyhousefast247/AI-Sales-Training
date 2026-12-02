@@ -63,6 +63,14 @@ const RUN_BUDGET_MS = 190_000;
  * also check the contacts behind the most recently active conversations.
  */
 const NOTES_CONTACTS_CAP = 60;
+/**
+ * GHL-native call statuses that mean nobody talked: no recording, no duration,
+ * nothing to score. (Observed vocabulary: completed, no-answer, failed, busy,
+ * canceled.) Filtered out before they ever become candidates.
+ */
+const NO_CONVERSATION_STATUSES = new Set([
+  "no-answer", "no_answer", "noanswer", "failed", "busy", "canceled", "cancelled", "voicemail", "missed",
+]);
 
 export interface PullSummary {
   ok: boolean;
@@ -77,7 +85,7 @@ export interface PullSummary {
   error?: string;
 }
 
-interface GhlClientOpts {
+export interface GhlClientOpts {
   token: string;
   locationId: string;
 }
@@ -99,7 +107,7 @@ async function ghlFetch(
   });
 }
 
-async function ghlJson<T>(opts: GhlClientOpts, path: string, version: string): Promise<T> {
+export async function ghlJson<T>(opts: GhlClientOpts, path: string, version: string): Promise<T> {
   const resp = await ghlFetch(opts, path, version);
   if (!resp.ok) {
     const text = await resp.text().catch(() => "");
@@ -122,22 +130,106 @@ function toIso(v: unknown): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-/** Cache GHL userId → email lookups within a run. */
-async function lookupUserEmail(
+/** A GHL user as the pull needs it: display name + email for rep attribution. */
+export interface GhlUserInfo {
+  id: string;
+  name: string | null;
+  email: string | null;
+}
+
+function userInfoFrom(id: string, data: any): GhlUserInfo {
+  const u = data?.user ?? data ?? {};
+  const first = String(pick(u, "firstName", "first_name") ?? "").trim();
+  const last = String(pick(u, "lastName", "last_name") ?? "").trim();
+  const name = (pick(u, "name") ?? [first, last].filter(Boolean).join(" ") ?? "").toString().trim() || null;
+  const email = (pick(u, "email") ?? null) as string | null;
+  return { id, name, email: email ? String(email).trim().toLowerCase() : null };
+}
+
+/** Cache GHL userId → user (name + email) lookups within a run. */
+async function lookupUser(
   opts: GhlClientOpts,
-  cache: Map<string, string | null>,
+  cache: Map<string, GhlUserInfo | null>,
   userId: string
-): Promise<string | null> {
+): Promise<GhlUserInfo | null> {
   if (cache.has(userId)) return cache.get(userId) ?? null;
   try {
     const data: any = await ghlJson(opts, `/users/${userId}`, CONTACTS_VERSION);
-    const email = (pick(data, "email", "user.email") ?? null) as string | null;
-    cache.set(userId, email);
-    return email;
+    const info = userInfoFrom(userId, data);
+    cache.set(userId, info);
+    return info;
   } catch {
     cache.set(userId, null);
     return null;
   }
+}
+
+/** All users on the location (for the rep-mapping UI and the sweep report). */
+export async function listGhlUsers(opts: GhlClientOpts): Promise<GhlUserInfo[]> {
+  const data: any = await ghlJson(opts, `/users/?locationId=${encodeURIComponent(opts.locationId)}`, CONTACTS_VERSION);
+  const rows: any[] = data?.users ?? data ?? [];
+  return rows.map((u) => userInfoFrom(String(pick(u, "id", "_id") ?? ""), u)).filter((u) => u.id);
+}
+
+/**
+ * Make sure the GHL user who placed a call maps to a rep in the app.
+ * Order: existing rep_aliases row → rep whose linked login email matches →
+ * active rep whose name matches (full name, or a single-word rep name equal to
+ * the GHL first name) → auto-create the rep (config.auto_create_reps !== false).
+ * Every resolution writes the alias so the next call is a single lookup, and
+ * a rep Curtis adds by name in the UI is picked up automatically. Returns the
+ * rep id, or null when nothing could be mapped (caller falls back to hints).
+ */
+export async function ensureGhlRep(
+  admin: SupabaseClient,
+  integration: IntegrationRow,
+  user: GhlUserInfo,
+  cfg: Record<string, any>
+): Promise<{ repId: string; how: "alias" | "email" | "name" | "created" } | null> {
+  const companyId = integration.company_id;
+  const { data: alias } = await admin
+    .from("rep_aliases")
+    .select("rep_id")
+    .eq("company_id", companyId)
+    .eq("provider", integration.provider)
+    .eq("alias", user.id)
+    .maybeSingle();
+  if (alias?.rep_id) return { repId: alias.rep_id, how: "alias" };
+
+  const { data: reps } = await admin
+    .from("reps")
+    .select("id, full_name, is_active, users:user_id (email)")
+    .eq("company_id", companyId)
+    .is("deleted_at", null);
+  const all = (reps ?? []) as any[];
+  const addAlias = async (repId: string) => {
+    const rows = [{ company_id: companyId, provider: integration.provider, alias: user.id, rep_id: repId }];
+    if (user.email) rows.push({ company_id: companyId, provider: integration.provider, alias: user.email, rep_id: repId });
+    await admin.from("rep_aliases").upsert(rows, { onConflict: "company_id,provider,alias", ignoreDuplicates: true });
+  };
+
+  if (user.email) {
+    const m = all.find((r) => String(r.users?.email ?? "").toLowerCase() === user.email);
+    if (m) { await addAlias(m.id); return { repId: m.id, how: "email" }; }
+  }
+  if (user.name) {
+    const norm = (v: string) => v.toLowerCase().replace(/\s+/g, " ").trim();
+    const full = norm(user.name);
+    const first = full.split(" ")[0];
+    const m =
+      all.find((r) => r.is_active && norm(r.full_name) === full) ??
+      all.find((r) => r.is_active && !norm(r.full_name).includes(" ") && norm(r.full_name) === first);
+    if (m) { await addAlias(m.id); return { repId: m.id, how: "name" }; }
+  }
+  if (cfg.auto_create_reps === false || !user.name) return null;
+  const { data: created, error } = await admin
+    .from("reps")
+    .insert({ company_id: companyId, full_name: user.name, role_title: "Acquisitions Rep" })
+    .select("id")
+    .single();
+  if (error || !created) return null;
+  await addAlias(created.id);
+  return { repId: created.id, how: "created" };
 }
 
 async function lookupContact(
@@ -344,6 +436,11 @@ export function messageToCandidate(conv: any, msg: any): CandidateCall | null {
   const status = String(pick(msg, "status") ?? "").toLowerCase();
   // Skip in-flight events; keep terminal + unknown statuses.
   if (["ringing", "in-progress", "queued", "initiated"].includes(status)) return null;
+  // GHL-native telephony (the team's dialer since Nov 2026) logs every dial
+  // attempt as a call message. Unanswered dials carry no duration and no
+  // recording — probing the recording endpoint for each one wasted dozens of
+  // fetches per run. Nothing to score, so they are not candidates at all.
+  if (NO_CONVERSATION_STATUSES.has(status)) return null;
 
   const durationRaw = pick(
     msg,
@@ -527,14 +624,22 @@ export async function pullGoHighLevelCalls(
   const recentConvContacts = conversations
     .map((conv) => pick(conv, "contactId", "contact_id") as string | undefined)
     .filter(Boolean) as string[];
+  // The team stopped dialing through WAVV in Nov 2026 — every call is now
+  // GHL-native telephony, which carries duration + recording on the message
+  // itself. The per-contact notes scan (~60 API calls/run) only ever found
+  // WAVV traces, so it is off unless config.scan_wavv_notes is true or a
+  // targeted single-contact run asks for it.
+  const scanWavvNotes = cfg.scan_wavv_notes === true || !!opts.contactId;
   const noteContactIds = opts.contactId
     ? [opts.contactId]
-    : [
-        ...new Set([
-          ...(candidates.map((c) => c.contactId).filter(Boolean) as string[]),
-          ...recentConvContacts.slice(0, NOTES_CONTACTS_CAP),
-        ]),
-      ];
+    : scanWavvNotes
+      ? [
+          ...new Set([
+            ...(candidates.map((c) => c.contactId).filter(Boolean) as string[]),
+            ...recentConvContacts.slice(0, NOTES_CONTACTS_CAP),
+          ]),
+        ]
+      : [];
   let notesDenied = 0;
   let notesFetched = 0;
   let wavvNotes = 0;
@@ -621,7 +726,31 @@ export async function pullGoHighLevelCalls(
       String(a.dateAdded ?? "").localeCompare(String(b.dateAdded ?? ""))
   );
 
-  const userEmailCache = new Map<string, string | null>();
+  const userCache = new Map<string, GhlUserInfo | null>();
+  const repMapNotes: string[] = [];
+  /**
+   * Attribution hints for ingestNormalizedCall: the dialing user's id + email
+   * (mapped to a rep up front — creating the rep if needed — so a new hire's
+   * first long call never fails with "no matching rep"), then the contact's
+   * assigned user as a fallback.
+   */
+  const buildRepHints = async (cand: CandidateCall, contact: any): Promise<string[]> => {
+    const repHints: string[] = [];
+    const assigned = pick(contact, "assignedTo", "assigned_to", "assignedUserId");
+    for (const uid of [cand.userId, assigned]) {
+      if (!uid) continue;
+      const user = await lookupUser(opts_, userCache, String(uid));
+      if (uid === cand.userId && user) {
+        const mapped = await ensureGhlRep(admin, integration, user, cfg);
+        if (mapped && mapped.how !== "alias" && repMapNotes.length < 5) {
+          repMapNotes.push(`${user.name ?? user.id} → rep ${mapped.repId} (${mapped.how})`);
+        }
+      }
+      repHints.push(String(uid));
+      if (user?.email) repHints.push(user.email);
+    }
+    return repHints;
+  };
   const contactCache = new Map<string, any>();
   // Only auto-ingest/score calls that are at least 15 minutes long. Shorter
   // calls are almost never real sales conversations, so scoring them wastes
@@ -861,13 +990,7 @@ export async function pullGoHighLevelCalls(
         const contact = cand.contactId
           ? await lookupContact(opts_, contactCache, cand.contactId)
           : null;
-        const repHints: string[] = [];
-        for (const uid of [cand.userId, pick(contact, "assignedTo", "assigned_to", "assignedUserId")]) {
-          if (!uid) continue;
-          repHints.push(String(uid));
-          const email = await lookupUserEmail(opts_, userEmailCache, String(uid));
-          if (email) repHints.push(email);
-        }
+        const repHints = await buildRepHints(cand, contact);
         const norm: NormalizedInboundCall = {
           externalId: cand.messageId,
           callDatetime: callStartIso(cand),
@@ -924,13 +1047,7 @@ export async function pullGoHighLevelCalls(
           const contact = cand.contactId
             ? await lookupContact(opts_, contactCache, cand.contactId)
             : null;
-          const repHints: string[] = [];
-          for (const uid of [cand.userId, pick(contact, "assignedTo", "assigned_to", "assignedUserId")]) {
-            if (!uid) continue;
-            repHints.push(String(uid));
-            const email = await lookupUserEmail(opts_, userEmailCache, String(uid));
-            if (email) repHints.push(email);
-          }
+          const repHints = await buildRepHints(cand, contact);
           const norm: NormalizedInboundCall = {
             externalId: cand.messageId,
             callDatetime: callStartIso(cand),
@@ -963,6 +1080,12 @@ export async function pullGoHighLevelCalls(
           continue;
         }
 
+        // A GHL-native message with no duration metadata and no recording
+        // 30+ minutes after it was logged will never get one — register it
+        // so the next 48h of runs don't re-probe the same dead message.
+        const ageMs = cand.dateAdded ? Date.now() - new Date(cand.dateAdded).getTime() : 0;
+        const dead = cand.source === "message" && !cand.wavvUuid && !cand.attachmentUrl && ageMs > 30 * 60_000;
+        if (dead) junkIds.add(cand.messageId);
         summary.skipped++;
         summary.details.push({
           external_id: cand.messageId,
@@ -970,7 +1093,9 @@ export async function pullGoHighLevelCalls(
           detail:
             cand.wavvUuid && !wavvConfigured()
               ? "WAVV note has no recording URL and WAVV_API_KEY is not set"
-              : "no recording available",
+              : dead
+                ? "no recording available (registered; won't re-probe)"
+                : "no recording available",
         });
         continue;
       }
@@ -1010,13 +1135,7 @@ export async function pullGoHighLevelCalls(
       const contact = cand.contactId
         ? await lookupContact(opts_, contactCache, cand.contactId)
         : null;
-      const repHints: string[] = [];
-      for (const uid of [cand.userId, pick(contact, "assignedTo", "assigned_to", "assignedUserId")]) {
-        if (!uid) continue;
-        repHints.push(String(uid));
-        const email = await lookupUserEmail(opts_, userEmailCache, String(uid));
-        if (email) repHints.push(email);
-      }
+      const repHints = await buildRepHints(cand, contact);
 
       const norm: NormalizedInboundCall = {
         externalId: cand.messageId,
@@ -1093,6 +1212,14 @@ export async function pullGoHighLevelCalls(
         last_sync_at: newCursor,
       })
       .eq("id", integration.id);
+  }
+
+  if (repMapNotes.length > 0) {
+    summary.details.push({
+      external_id: "(rep-map)",
+      status: "processed",
+      detail: `GHL users mapped to reps this run: ${repMapNotes.join("; ")}`,
+    });
   }
 
   console.log(
