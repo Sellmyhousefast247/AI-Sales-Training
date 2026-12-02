@@ -4,6 +4,7 @@ import { pullGoHighLevelCalls } from "@/lib/integrations/ghl-pull";
 import { processCallMedia } from "@/lib/integrations/ingest";
 import type { IntegrationRow } from "@/lib/integrations/types";
 import { MAX_AUTO_SCORING_ATTEMPTS } from "@/lib/scoring/run-scoring";
+import { refreshSweepCache } from "@/lib/integrations/ghl-sweep";
 
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
@@ -109,5 +110,27 @@ async function run(req: NextRequest) {
     }
   }
 
-  return NextResponse.json({ integrations: results.length, results, retries });
+  // Keep the GHL sweep cache (served by /api/health?ghl=1) under ~1h old.
+  // Only when the run left headroom: a sweep is ~10-40 s of GHL API calls.
+  let sweep: string | null = null;
+  if (!lookbackHours && !contactId && Date.now() - started < 200_000) {
+    const token = process.env.GHL_API_TOKEN;
+    for (const row of (integrations ?? []) as IntegrationRow[]) {
+      const locationId = (row.config_json as any)?.ghl_location_id ?? process.env.GHL_LOCATION_ID;
+      if (!token || !locationId) continue;
+      try {
+        const { data: fresh } = await admin.from("integrations").select("config_json").eq("id", row.id).maybeSingle();
+        const c = await refreshSweepCache(
+          admin,
+          { id: row.id, company_id: row.company_id, config_json: fresh?.config_json ?? row.config_json },
+          { token, locationId, deadlineMs: 40_000, maxAgeMin: 50 }
+        );
+        sweep = c ? `cached ${c.at} (${c.result.call_messages} call msgs, ${c.result.missing_in_app.length} missing)` : "skipped";
+      } catch (err: any) {
+        sweep = `sweep failed: ${String(err?.message ?? err).slice(0, 160)}`;
+      }
+    }
+  }
+
+  return NextResponse.json({ integrations: results.length, results, retries, sweep });
 }
