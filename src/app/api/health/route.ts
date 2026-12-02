@@ -2,14 +2,18 @@ import { NextRequest, NextResponse } from "next/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { MAX_AUTO_SCORING_ATTEMPTS } from "@/lib/scoring/run-scoring";
 import { healthToken } from "@/lib/health/token";
+import { sweepGhlCalls, type SweepResult } from "@/lib/integrations/ghl-sweep";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 30;
+export const maxDuration = 120;
 
 /**
  * GET /api/health — public liveness ping (db ok?).
  * GET /api/health?token=<derived> — read-only pipeline health for the
  * twice-daily "are any leads stuck?" check.
+ *
+ * Add &ghl=1 to also sweep GoHighLevel's own call log for the last 24h and
+ * report any 15-min+ call the app never ingested (plus per-rep dial counts).
  *
  * Auth: a token DERIVED from CRON_SECRET (sha256 of CRON_SECRET + ":health")
  * so a monitor can hold a URL that reveals nothing else and can change
@@ -110,14 +114,67 @@ export async function GET(req: NextRequest) {
     }));
 
   const lastScoreAt = recentScores?.[0]?.created_at ?? null;
-  const ok = stuckScoring.length === 0 && stuckTranscribing.length === 0;
+
+  // Optional: what did the dialer itself see? Any long call GHL logged 45+
+  // minutes ago that the app has no row for is a missed lead.
+  let ghl: null | {
+    scanned_conversations: number;
+    call_messages: number;
+    truncated: boolean;
+    by_user: Array<{ user: string; calls: number; answered: number; talk_minutes: number; long_calls: number }>;
+    long_calls: SweepResult["long_calls"];
+    missing_in_app: SweepResult["missing_in_app"];
+    error?: string;
+  } = null;
+  if (req.nextUrl.searchParams.get("ghl")) {
+    const { data: integ } = await admin
+      .from("integrations")
+      .select("company_id, config_json")
+      .eq("provider", "gohighlevel")
+      .eq("is_active", true)
+      .limit(1)
+      .maybeSingle();
+    const token = process.env.GHL_API_TOKEN;
+    const locationId = (integ?.config_json as any)?.ghl_location_id ?? process.env.GHL_LOCATION_ID;
+    if (integ && token && locationId) {
+      try {
+        const sw = await sweepGhlCalls(
+          admin,
+          { token, locationId, companyId: integ.company_id },
+          { sinceMs: now - 24 * 3600_000, minSeconds: 900, deadlineMs: 70_000 }
+        );
+        ghl = {
+          scanned_conversations: sw.scanned_conversations,
+          call_messages: sw.call_messages,
+          truncated: sw.truncated,
+          by_user: Object.entries(sw.users)
+            .map(([id, u]) => ({ user: u.name ?? id, calls: u.calls, answered: u.answered, talk_minutes: Math.round(u.total_seconds / 60), long_calls: u.long_calls }))
+            .sort((a, b) => b.calls - a.calls),
+          long_calls: sw.long_calls,
+          // Give the 5-minute pull a fair window before calling a call "missed".
+          missing_in_app: sw.missing_in_app.filter((l) => now - new Date(l.started_at as string).getTime() > 45 * 60_000),
+        };
+      } catch (err: any) {
+        ghl = { scanned_conversations: 0, call_messages: 0, truncated: false, by_user: [], long_calls: [], missing_in_app: [], error: String(err?.message ?? err).slice(0, 200) };
+      }
+    } else {
+      ghl = { scanned_conversations: 0, call_messages: 0, truncated: false, by_user: [], long_calls: [], missing_in_app: [], error: "GoHighLevel not configured" };
+    }
+  }
+
+  const missed = ghl?.missing_in_app.length ?? 0;
+  const ok = stuckScoring.length === 0 && stuckTranscribing.length === 0 && missed === 0 && !ghl?.error;
 
   return NextResponse.json({
     ok,
     checked_at: new Date(now).toISOString(),
     summary: ok
       ? "All clear — no stuck leads."
-      : `${stuckScoring.length} call(s) waiting on scoring, ${stuckTranscribing.length} waiting on transcription.`,
+      : [
+          `${stuckScoring.length} call(s) waiting on scoring, ${stuckTranscribing.length} waiting on transcription`,
+          missed ? `${missed} long call(s) in GoHighLevel never reached the app` : null,
+          ghl?.error ? `GoHighLevel sweep failed: ${ghl.error}` : null,
+        ].filter(Boolean).join("; ") + ".",
     scored_last_24h: recentScores?.length ?? 0,
     last_score_at: lastScoreAt,
     last_call_ingested: lastCall
@@ -125,6 +182,7 @@ export async function GET(req: NextRequest) {
       : null,
     stuck_scoring: stuckScoring,
     stuck_transcribing: stuckTranscribing,
+    ghl,
     hints: {
       rescore: "POST /api/calls/score {call_id, force:true} (signed-in admin) — a manual re-score resets the attempt counter.",
       exhausted: "attempts_exhausted=true means the automatic retries gave up; open the call page and press Retry, or re-score manually.",
