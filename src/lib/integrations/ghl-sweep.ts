@@ -153,3 +153,49 @@ export async function sweepGhlCalls(
   res.long_calls.sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)));
   return res;
 }
+
+/** Cached sweep as stored in integrations.config_json.health_sweep. */
+export interface CachedSweep {
+  at: string;
+  result: SweepResult;
+}
+
+const SWEEP_CACHE_MAX_LONG = 60;
+
+/**
+ * Run the 24h sweep and store it on the integration row so the health
+ * endpoint can answer instantly (the live sweep takes 10-40 s, which is
+ * longer than the scheduled monitor's fetch is willing to wait). Called
+ * from the 5-minute pull cron when the cache is older than `maxAgeMin`.
+ */
+export async function refreshSweepCache(
+  admin: SupabaseClient,
+  integration: { id: string; company_id: string; config_json: any },
+  opts: { token: string; locationId: string; deadlineMs?: number; maxAgeMin?: number }
+): Promise<CachedSweep | null> {
+  const cfg = (integration.config_json ?? {}) as Record<string, any>;
+  const prev = cfg.health_sweep as CachedSweep | undefined;
+  const maxAge = (opts.maxAgeMin ?? 50) * 60_000;
+  if (prev?.at && Date.now() - new Date(prev.at).getTime() < maxAge) return prev;
+  const result = await sweepGhlCalls(
+    admin,
+    { token: opts.token, locationId: opts.locationId, companyId: integration.company_id },
+    { sinceMs: Date.now() - 24 * 3600_000, minSeconds: 900, deadlineMs: opts.deadlineMs ?? 40_000 }
+  );
+  const cached: CachedSweep = {
+    at: new Date().toISOString(),
+    result: {
+      ...result,
+      long_calls: result.long_calls.slice(0, SWEEP_CACHE_MAX_LONG),
+      missing_in_app: result.missing_in_app.slice(0, SWEEP_CACHE_MAX_LONG),
+    },
+  };
+  // Re-read config right before writing so a pull that finished meanwhile
+  // (cursor/junk registry) is not clobbered.
+  const { data: fresh } = await admin.from("integrations").select("config_json").eq("id", integration.id).maybeSingle();
+  await admin
+    .from("integrations")
+    .update({ config_json: { ...((fresh?.config_json as any) ?? cfg), health_sweep: cached } })
+    .eq("id", integration.id);
+  return cached;
+}
