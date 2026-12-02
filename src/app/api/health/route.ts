@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { MAX_AUTO_SCORING_ATTEMPTS } from "@/lib/scoring/run-scoring";
 import { healthToken } from "@/lib/health/token";
-import { sweepGhlCalls, type SweepResult } from "@/lib/integrations/ghl-sweep";
+import { sweepGhlCalls, type CachedSweep, type SweepResult } from "@/lib/integrations/ghl-sweep";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -118,6 +118,8 @@ export async function GET(req: NextRequest) {
   // Optional: what did the dialer itself see? Any long call GHL logged 45+
   // minutes ago that the app has no row for is a missed lead.
   let ghl: null | {
+    sweep_at?: string;
+    sweep_age_minutes?: number | null;
     scanned_conversations: number;
     call_messages: number;
     truncated: boolean;
@@ -138,12 +140,22 @@ export async function GET(req: NextRequest) {
     const locationId = (integ?.config_json as any)?.ghl_location_id ?? process.env.GHL_LOCATION_ID;
     if (integ && token && locationId) {
       try {
-        const sw = await sweepGhlCalls(
-          admin,
-          { token, locationId, companyId: integ.company_id },
-          { sinceMs: now - 24 * 3600_000, minSeconds: 900, deadlineMs: 70_000 }
-        );
+        // The 5-minute pull cron keeps a sweep cached on the integration row;
+        // serve it (instant) unless it is missing/older than 3h — the monitor's
+        // fetch times out on a live sweep. ?ghl=live forces a fresh sweep.
+        const cached = (integ.config_json as any)?.health_sweep as CachedSweep | undefined;
+        const cacheAgeMin = cached?.at ? Math.round((now - new Date(cached.at).getTime()) / 60_000) : null;
+        const useCache = req.nextUrl.searchParams.get("ghl") !== "live" && cached && cacheAgeMin != null && cacheAgeMin <= 180;
+        const sw = useCache
+          ? cached!.result
+          : await sweepGhlCalls(
+              admin,
+              { token, locationId, companyId: integ.company_id },
+              { sinceMs: now - 24 * 3600_000, minSeconds: 900, deadlineMs: 70_000 }
+            );
         ghl = {
+          sweep_at: useCache ? cached!.at : new Date(now).toISOString(),
+          sweep_age_minutes: useCache ? cacheAgeMin : 0,
           scanned_conversations: sw.scanned_conversations,
           call_messages: sw.call_messages,
           truncated: sw.truncated,
@@ -152,7 +164,9 @@ export async function GET(req: NextRequest) {
             .sort((a, b) => b.calls - a.calls),
           long_calls: sw.long_calls,
           // Give the 5-minute pull a fair window before calling a call "missed".
-          missing_in_app: sw.missing_in_app.filter((l) => now - new Date(l.started_at as string).getTime() > 45 * 60_000),
+          missing_in_app: sw.missing_in_app.filter(
+            (l) => new Date(sw.until).getTime() - new Date(l.started_at as string).getTime() > 45 * 60_000
+          ),
         };
       } catch (err: any) {
         ghl = { scanned_conversations: 0, call_messages: 0, truncated: false, by_user: [], long_calls: [], missing_in_app: [], error: String(err?.message ?? err).slice(0, 200) };
