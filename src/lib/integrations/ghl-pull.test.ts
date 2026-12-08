@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { messageToCandidate, noteToCandidate } from "./ghl-pull";
+import { isLongByMetadata, messageToCandidate, noteToCandidate, recordingGraceExpired } from "./ghl-pull";
 
 const conv = { id: "conv_1", contactId: "contact_1" };
 
@@ -153,5 +153,33 @@ describe("noteToCandidate", () => {
       body: "https://file.wavv.com/recordings/deadbeef/5551234567.mp3?download=true",
     });
     expect(cand!.messageId).toBe("wavv-note:note_3");
+  });
+});
+
+describe("recordingGraceExpired", () => {
+  const MIN = 900;
+  const t0 = Date.parse("2026-12-07T20:11:42.331Z"); // call start
+  it("does not write off a 42-min call the first time the pull sees it (Dec 7 Kimberlie Furrh)", () => {
+    // 50 min after the call STARTED = 8 min after it ended. Old rule (30 min from start) junked it.
+    const cand = { dateAdded: new Date(t0).toISOString(), durationSec: 2541 };
+    expect(recordingGraceExpired(cand, MIN, t0 + 50 * 60_000)).toBe(false);
+    expect(isLongByMetadata(cand, MIN)).toBe(true);
+  });
+  it("keeps a long-by-metadata call alive for 24 h after it ended, then writes it off", () => {
+    const cand = { dateAdded: new Date(t0).toISOString(), durationSec: 2541 };
+    const end = t0 + 2541 * 1000;
+    expect(recordingGraceExpired(cand, MIN, end + 23 * 60 * 60_000)).toBe(false);
+    expect(recordingGraceExpired(cand, MIN, end + 25 * 60 * 60_000)).toBe(true);
+  });
+  it("writes off a recording-less short/unknown-duration message 30 min after it ended", () => {
+    const unknown = { dateAdded: new Date(t0).toISOString(), durationSec: null };
+    expect(recordingGraceExpired(unknown, MIN, t0 + 20 * 60_000)).toBe(false);
+    expect(recordingGraceExpired(unknown, MIN, t0 + 31 * 60_000)).toBe(true);
+    const short = { dateAdded: new Date(t0).toISOString(), durationSec: 600 };
+    expect(recordingGraceExpired(short, MIN, t0 + 35 * 60_000)).toBe(false); // ended at +10, grace to +40
+    expect(recordingGraceExpired(short, MIN, t0 + 41 * 60_000)).toBe(true);
+  });
+  it("never writes off a message without a timestamp", () => {
+    expect(recordingGraceExpired({ dateAdded: null, durationSec: 2541 }, MIN)).toBe(false);
   });
 });
