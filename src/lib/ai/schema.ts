@@ -44,8 +44,10 @@ export const scorecardOutputSchema = z.object({
       typeof stepScore
     >
   ),
-  total_score: z.number().int().min(0).max(100),
-  final_score: z.number().min(0).max(10),
+  // Both are recomputed from step_scores by the caller, so a scorecard that
+  // omits them (long calls occasionally do) must not be rejected for it.
+  total_score: z.number().nullish().transform((v) => v ?? 0),
+  final_score: z.number().nullish().transform((v) => v ?? 0),
   critical_breakpoint: criticalBreakpoint,
   what_was_done_well: z.string(),
   areas_for_improvement: z.array(improvementItem).min(1),
