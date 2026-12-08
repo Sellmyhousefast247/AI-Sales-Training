@@ -37,6 +37,23 @@ const INITIAL_LOOKBACK_MS = 24 * 60 * 60 * 1000;
  * the conversation-scan cursor — catches backdated late-synced calls.
  */
 const CANDIDATE_LOOKBACK_MS = 48 * 60 * 60 * 1000;
+/**
+ * How long a recording-less GHL call message is re-probed before it is
+ * written off (junk-registered, never probed again). Measured from the call's
+ * END (dateAdded is the call START; GHL only renders the recording after the
+ * call ends), otherwise a call longer than the grace is "too old" the first
+ * time the pull sees it and gets junked before its recording ever exists —
+ * that is how a 42-min call vanished on Dec 7.
+ */
+const SHORT_CALL_RECORDING_GRACE_MS = 30 * 60_000;
+/**
+ * A call GHL itself reports as >= minDuration is a real conversation we must
+ * not lose: keep probing it for a full day after it ended. The cost is one
+ * cheap recording GET per 5-min run — never a transcription.
+ */
+const LONG_CALL_RECORDING_GRACE_MS = 24 * 60 * 60_000;
+/** Junk-registry marker for ids whose verdict is final (recording seen, too short/tiny). */
+const FINAL_JUNK_PREFIX = "final:";
 /** Conversations page size + max pages (SMS blasts can flood the recent list). */
 const CONVERSATIONS_PAGE_SIZE = 100;
 const MAX_CONVERSATION_PAGES = 5;
@@ -305,6 +322,34 @@ interface CandidateCall {
   attachmentUrl: string | null;
   /** WAVV call uuid from the note marker — recording fetchable via WAVV API. */
   wavvUuid: string | null;
+}
+
+/** GHL's own metadata says this call is long enough to score. */
+export function isLongByMetadata(
+  cand: Pick<CandidateCall, "durationSec">,
+  minDuration: number
+): boolean {
+  return cand.durationSec != null && cand.durationSec >= minDuration;
+}
+
+/**
+ * True once a recording-less message has been given enough time (since the
+ * call ENDED) for GHL to render its recording — after that it is written off.
+ * Long-by-metadata calls get a 24 h grace; everything else 30 min.
+ */
+export function recordingGraceExpired(
+  cand: Pick<CandidateCall, "dateAdded" | "durationSec">,
+  minDuration: number,
+  nowMs: number = Date.now()
+): boolean {
+  if (!cand.dateAdded) return false;
+  const startMs = new Date(cand.dateAdded).getTime();
+  if (!Number.isFinite(startMs)) return false;
+  const endMs = startMs + (cand.durationSec ?? 0) * 1000;
+  const grace = isLongByMetadata(cand, minDuration)
+    ? LONG_CALL_RECORDING_GRACE_MS
+    : SHORT_CALL_RECORDING_GRACE_MS;
+  return nowMs - endMs > grace;
 }
 
 /**
@@ -794,12 +839,25 @@ export async function pullGoHighLevelCalls(
       startMs: new Date(c.dateAdded as string).getTime() - (c.durationSec as number) * 1000,
     }));
 
+  let unjunked = 0;
   for (const cand of candidates) {
     // Known junk from a previous run — don't even do the dedup select.
     if (junkIds.has(cand.messageId)) {
-      junkSkips++;
-      summary.skipped++;
-      continue;
+      // Exception: a call GHL reports as long, still inside its recording
+      // grace, whose verdict is not final (no recording was ever seen). It
+      // was junked by the old 30-min-from-start rule or on a transient GHL
+      // error — forget the entry and probe it again.
+      const revive =
+        isLongByMetadata(cand, minDuration) &&
+        !junkIds.has(FINAL_JUNK_PREFIX + cand.messageId) &&
+        !recordingGraceExpired(cand, minDuration);
+      if (!revive) {
+        junkSkips++;
+        summary.skipped++;
+        continue;
+      }
+      junkIds.delete(cand.messageId);
+      unjunked++;
     }
     // Message twin of a WAVV note in this batch: the note carries the real
     // duration and uuid, so this copy never needs a probe or a DB select.
@@ -1080,11 +1138,15 @@ export async function pullGoHighLevelCalls(
           continue;
         }
 
-        // A GHL-native message with no duration metadata and no recording
-        // 30+ minutes after it was logged will never get one — register it
-        // so the next 48h of runs don't re-probe the same dead message.
-        const ageMs = cand.dateAdded ? Date.now() - new Date(cand.dateAdded).getTime() : 0;
-        const dead = cand.source === "message" && !cand.wavvUuid && !cand.attachmentUrl && ageMs > 30 * 60_000;
+        // A GHL-native message with no recording once its grace (measured from
+        // the call END) has passed will never get one — register it so the
+        // next 48h of runs don't re-probe the same dead message. Inside the
+        // grace it is probed again next run (long calls: up to 24 h).
+        const dead =
+          cand.source === "message" &&
+          !cand.wavvUuid &&
+          !cand.attachmentUrl &&
+          recordingGraceExpired(cand, minDuration);
         if (dead) junkIds.add(cand.messageId);
         summary.skipped++;
         summary.details.push({
@@ -1095,7 +1157,9 @@ export async function pullGoHighLevelCalls(
               ? "WAVV note has no recording URL and WAVV_API_KEY is not set"
               : dead
                 ? "no recording available (registered; won't re-probe)"
-                : "no recording available",
+                : isLongByMetadata(cand, minDuration)
+                  ? `no recording available yet (GHL reports ${cand.durationSec}s — will re-probe)`
+                  : "no recording available",
         });
         continue;
       }
@@ -1108,6 +1172,7 @@ export async function pullGoHighLevelCalls(
       if (cand.durationSec == null && rec.bytes.byteLength < 500_000) {
         processedHeavy--;
         junkIds.add(cand.messageId); // never probe this clip again
+        junkIds.add(FINAL_JUNK_PREFIX + cand.messageId);
         summary.skipped++;
         summary.details.push({
           external_id: cand.messageId,
@@ -1120,6 +1185,7 @@ export async function pullGoHighLevelCalls(
       if (t.durationSec != null && t.durationSec < minDuration) {
         processedHeavy--; // short call, no scoring done — refund the slot
         junkIds.add(cand.messageId); // duration is final — never probe again
+        junkIds.add(FINAL_JUNK_PREFIX + cand.messageId);
         summary.skipped++;
         summary.details.push({
           external_id: cand.messageId,
@@ -1223,7 +1289,7 @@ export async function pullGoHighLevelCalls(
   }
 
   console.log(
-    `[pull] done ${Date.now() - runStarted}ms: created=${summary.created} dup=${summary.duplicates} skipped=${summary.skipped} failed=${summary.failed} junkKnown=${junkSkips} budgetDeferred=${budgetDeferred} cursor=${summary.cursor ?? "(unchanged)"}`
+    `[pull] done ${Date.now() - runStarted}ms: created=${summary.created} dup=${summary.duplicates} skipped=${summary.skipped} failed=${summary.failed} junkKnown=${junkSkips} unjunked=${unjunked} budgetDeferred=${budgetDeferred} cursor=${summary.cursor ?? "(unchanged)"}`
   );
   return summary;
 }
