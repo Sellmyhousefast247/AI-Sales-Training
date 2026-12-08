@@ -85,6 +85,31 @@ async function ghlTranscriptionText(opts: GhlClientOpts, messageId: string): Pro
   }
 }
 
+/** Resolve a contact id from a free-text query (name or phone) via GHL contacts search. */
+export async function findGhlContactId(
+  integration: IntegrationRow,
+  query: string
+): Promise<{ id: string; name: string | null } | null> {
+  const cfg = (integration.config_json ?? {}) as Record<string, any>;
+  const token = process.env.GHL_API_TOKEN ?? null;
+  const locationId = cfg.ghl_location_id ?? process.env.GHL_LOCATION_ID ?? null;
+  if (!token || !locationId) return null;
+  const opts: GhlClientOpts = { token, locationId };
+  const data: any = await ghlJson(
+    opts,
+    `/contacts/?locationId=${encodeURIComponent(locationId)}&query=${encodeURIComponent(query)}&limit=5`,
+    CONTACTS_VERSION
+  );
+  const rows: any[] = data?.contacts ?? [];
+  const first = rows[0];
+  if (!first?.id) return null;
+  const name =
+    pick(first, "contactName", "name", "fullName") ??
+    [pick(first, "firstName"), pick(first, "lastName")].filter(Boolean).join(" ") ??
+    null;
+  return { id: String(first.id), name };
+}
+
 function pick(obj: any, ...keys: string[]): any {
   for (const k of keys) {
     const v = obj?.[k];
