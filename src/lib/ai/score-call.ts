@@ -7,6 +7,7 @@ import {
 } from "./prompts";
 import { scorecardOutputSchema, type ParsedScorecard } from "./schema";
 import { ROAD_TO_DEAL_STEPS } from "@/lib/types";
+import { lenientJsonParse, jsonParseFailure } from "./json-repair";
 
 const MODEL = process.env.ANTHROPIC_MODEL_PRIMARY ?? "claude-sonnet-4-6";
 
@@ -57,31 +58,112 @@ function estimateCost(model: string, input: number, output: number) {
 }
 
 /**
- * Best-effort JSON repair for model output: escapes raw control characters
- * that appear INSIDE quoted strings and strips trailing commas, then parses.
- * Returns undefined when the text still isn't valid JSON (e.g. truncated).
+ * Model used to re-emit a scorecard whose JSON the primary model mangled
+ * beyond text repair. It only reformats — no transcript, no judgement — so a
+ * small fast model is enough (~6k output tokens, well under a minute).
  */
-function lenientJsonParse(text: string): unknown {
-  let out = "";
-  let inStr = false;
-  let esc = false;
-  for (const ch of text) {
-    if (inStr) {
-      if (esc) { out += ch; esc = false; continue; }
-      if (ch === "\\") { out += ch; esc = true; continue; }
-      if (ch === '"') { inStr = false; out += ch; continue; }
-      if (ch === "\n") { out += "\\n"; continue; }
-      if (ch === "\r") { continue; }
-      if (ch === "\t") { out += "\\t"; continue; }
-      out += ch;
-    } else {
-      if (ch === '"') inStr = true;
-      out += ch;
+const REPAIR_MODEL = process.env.ANTHROPIC_MODEL_REPAIR ?? "claude-haiku-4-5-20251001";
+
+/**
+ * The model intermittently JSON-encodes values that should be native — an
+ * object handed back as a string (e.g. step_scores), or even an enum scalar
+ * returned quoted (deal_risk: "\"high\""). Recursively decode any string
+ * that is itself valid (or repairable) JSON so validation sees the real
+ * shape regardless of which field the model wrapped.
+ */
+export function deepUnwrap(val: unknown): unknown {
+  if (typeof val === "string") {
+    let s = val.trim();
+    if (s.startsWith("```")) {
+      s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
     }
+    const looksEncoded =
+      s.startsWith("{") ||
+      s.startsWith("[") ||
+      (s.length > 1 && s.startsWith('"') && s.endsWith('"'));
+    if (looksEncoded) {
+      const decoded = lenientJsonParse(s);
+      return decoded === undefined ? val : deepUnwrap(decoded);
+    }
+    return val;
   }
-  out = out.replace(/,\s*([}\]])/g, "$1");
+  if (Array.isArray(val)) return val.map(deepUnwrap);
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = deepUnwrap(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+/**
+ * Normalise a raw score_call tool input into the shape the schema expects:
+ * decode stringified fields, then hoist a whole scorecard that the model
+ * nested inside step_scores (long calls do this — as an object or a string).
+ */
+export function coerceScorecardInput(raw: unknown): Record<string, unknown> {
+  let coerced = deepUnwrap(raw) as Record<string, unknown>;
+  const nested = coerced?.step_scores as any;
+  if (nested && typeof nested === "object" && !Array.isArray(nested) && "step_scores" in nested) {
+    coerced = { ...coerced, ...nested };
+  }
+  return coerced;
+}
+
+function validationDetail(coerced: Record<string, unknown>, issues: { path: PropertyKey[]; message: string }[]) {
+  return issues.slice(0, 3).map((iss) => {
+    const key = String(iss.path[0] ?? "");
+    const v = (coerced as any)[key];
+    const sample = typeof v === "string" ? v.slice(0, 300) : JSON.stringify(v)?.slice(0, 300);
+    const why = typeof v === "string" && /^[\[{]/.test(v.trim()) ? `; parse=${jsonParseFailure(v.trim()).slice(0, 300)}` : "";
+    return `${iss.path.join(".")}: ${iss.message}; type=${typeof v}; len=${typeof v === "string" ? v.length : "n/a"}${why}; sample=${sample}`;
+  });
+}
+
+
+/**
+ * Latest point (ms since scoring started) at which a model-assisted repair is
+ * still attempted. The Vercel function is capped at 300s; a long first pass
+ * takes ~150s and the repair ~30-60s on the small model.
+ */
+const REPAIR_DEADLINE_MS = Number(process.env.SCORING_REPAIR_DEADLINE_MS ?? 200_000);
+
+/**
+ * Ask the small model to re-emit a malformed scorecard as native JSON via the
+ * same score_call tool. Returns undefined on any failure — callers then fall
+ * back to the original validation error.
+ */
+async function repairWithModel(
+  rawInput: unknown
+): Promise<{ input: unknown; inputTokens: number; outputTokens: number } | undefined> {
   try {
-    return JSON.parse(out);
+    const blob = typeof rawInput === "string" ? rawInput : JSON.stringify(rawInput);
+    const resp = await client().messages.create({
+      model: REPAIR_MODEL,
+      max_tokens: 12000,
+      temperature: 0,
+      system:
+        "You convert a malformed scorecard into a valid score_call tool call. " +
+        "Preserve every score, quote and sentence EXACTLY as written — do not " +
+        "re-score, shorten, or add content. Fix only the structure: every field " +
+        "must be native JSON (step_scores and critical_breakpoint as objects, " +
+        "list fields as arrays, numbers as numbers, enums as bare strings). If " +
+        "the whole scorecard is nested inside step_scores, un-nest it. If " +
+        "total_score or final_score is missing, compute them from the ten step " +
+        "scores (sum, and sum/10).",
+      tools: [SCORE_CALL_TOOL as unknown as Anthropic.Tool],
+      tool_choice: { type: "tool", name: "score_call" },
+      messages: [{ role: "user", content: `Malformed scorecard:\n\n${blob.slice(0, 120_000)}` }],
+    });
+    const toolUse = resp.content.find((c) => c.type === "tool_use") as Anthropic.ToolUseBlock | undefined;
+    if (!toolUse || resp.stop_reason === "max_tokens") return undefined;
+    return {
+      input: toolUse.input,
+      inputTokens: resp.usage.input_tokens,
+      outputTokens: resp.usage.output_tokens,
+    };
   } catch {
     return undefined;
   }
@@ -96,6 +178,7 @@ export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult>
     "JSON arrays, and enum/number/string fields as bare values. Do NOT return " +
     "any field as a quoted/escaped JSON string or wrapped in code fences.";
 
+  const started = Date.now();
   const attempt = async (temperature: number, nudge: boolean) => {
     const resp = await client().messages.create({
       model: MODEL,
@@ -155,63 +238,41 @@ export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult>
       );
     }
 
-    // The model intermittently JSON-encodes values that should be native — an
-    // object handed back as a string (e.g. step_scores), or even an enum scalar
-    // returned quoted (deal_risk: "\"high\""). Recursively decode any string
-    // that is itself valid JSON (object, array, or quoted scalar) so validation
-    // sees the real shape regardless of which field the model wrapped.
-    const deepUnwrap = (val: unknown): unknown => {
-      if (typeof val === "string") {
-        let s = val.trim();
-        if (s.startsWith("```")) {
-          s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
-        }
-        const looksEncoded =
-          s.startsWith("{") ||
-          s.startsWith("[") ||
-          (s.length > 1 && s.startsWith('"') && s.endsWith('"'));
-        if (looksEncoded) {
-          try {
-            return deepUnwrap(JSON.parse(s));
-          } catch {
-            // Common model defects: raw newlines/tabs inside quoted strings,
-            // trailing commas. Repair and retry before giving up.
-            const repaired = lenientJsonParse(s);
-            return repaired === undefined ? val : deepUnwrap(repaired);
-          }
-        }
-        return val;
-      }
-      if (Array.isArray(val)) return val.map(deepUnwrap);
-      if (val && typeof val === "object") {
-        const out: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-          out[k] = deepUnwrap(v);
-        }
-        return out;
-      }
-      return val;
-    };
-    let coerced = deepUnwrap(toolUse.input) as Record<string, unknown>;
-    // Long calls occasionally come back with the ENTIRE scorecard nested
-    // inside step_scores (as an object or a JSON string). Hoist it.
-    const nested = coerced.step_scores as any;
-    if (nested && typeof nested === "object" && !Array.isArray(nested) && "step_scores" in nested) {
-      coerced = { ...coerced, ...nested };
-    }
-    const validated = scorecardOutputSchema.safeParse(coerced);
+    let coerced = coerceScorecardInput(toolUse.input);
+    let validated = scorecardOutputSchema.safeParse(coerced);
+    let inputTokens = resp.usage.input_tokens;
+    let outputTokens = resp.usage.output_tokens;
+    let costUsd = estimateCost(MODEL, inputTokens, outputTokens);
+    let modelUsed: string = MODEL;
+
     if (!validated.success) {
-      // Surface WHAT the model sent for the failing field(s) so a repeat
-      // failure on a long call is diagnosable from the error alone.
-      const detail = validated.error.issues.slice(0, 3).map((iss) => {
-        const key = String(iss.path[0] ?? "");
-        const v = (coerced as any)[key];
-        const sample = typeof v === "string" ? v.slice(0, 600) : JSON.stringify(v)?.slice(0, 600);
-        return `${iss.path.join(".")}: ${iss.message}; type=${typeof v}; len=${typeof v === "string" ? v.length : "n/a"}; sample=${sample}`;
-      });
-      throw new Error(
-        `scorecard validation failed (stop_reason=${resp.stop_reason}, out_tokens=${resp.usage?.output_tokens}) :: ${detail.join(" || ")}`
-      );
+      const firstDetail = validationDetail(coerced, validated.error.issues);
+      // Text repair wasn't enough (typically step_scores is still an
+      // unparseable string). Before giving up on a pass that may have cost
+      // 2+ minutes, have a small model re-emit the SAME content as native
+      // JSON — pure reformatting, no re-judging — when the budget allows.
+      const elapsed = Date.now() - started;
+      if (elapsed < REPAIR_DEADLINE_MS) {
+        const repaired = await repairWithModel(toolUse.input);
+        if (repaired) {
+          coerced = coerceScorecardInput(repaired.input);
+          validated = scorecardOutputSchema.safeParse(coerced);
+          inputTokens += repaired.inputTokens;
+          outputTokens += repaired.outputTokens;
+          costUsd += estimateCost(REPAIR_MODEL, repaired.inputTokens, repaired.outputTokens);
+          modelUsed = `${MODEL}+repair:${REPAIR_MODEL}`;
+        }
+      }
+      if (!validated.success) {
+        // Surface WHAT the model sent for the failing field(s) so a repeat
+        // failure on a long call is diagnosable from the error alone.
+        const detail = validationDetail(coerced, validated.error.issues);
+        throw new Error(
+          `scorecard validation failed (stop_reason=${resp.stop_reason}, out_tokens=${resp.usage?.output_tokens}, repair=${
+            elapsed < REPAIR_DEADLINE_MS ? "tried" : "skipped (budget)"
+          }) :: ${detail.join(" || ")} || before-repair: ${firstDetail[0] ?? ""}`
+        );
+      }
     }
     const parsed = validated.data;
 
@@ -227,10 +288,10 @@ export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult>
     return {
       parsed,
       raw: toolUse.input,
-      model: MODEL,
-      inputTokens: resp.usage.input_tokens,
-      outputTokens: resp.usage.output_tokens,
-      costUsd: estimateCost(MODEL, resp.usage.input_tokens, resp.usage.output_tokens),
+      model: modelUsed,
+      inputTokens,
+      outputTokens,
+      costUsd,
     } as ScoreCallResult;
   };
 
@@ -266,7 +327,6 @@ export async function scoreCall(input: ScoreCallInput): Promise<ScoreCallResult>
   // budget, fail fast instead — the retry job picks the call up again in a
   // fresh invocation (at temperature 0.6, see isRetry above), which is
   // strictly better than a silent timeout.
-  const started = Date.now();
   const PASS_BUDGET_MS = Number(process.env.SCORING_SECOND_PASS_CUTOFF_MS ?? 130_000);
   let lastErr: unknown;
   for (const [i, pass] of passes.entries()) {
