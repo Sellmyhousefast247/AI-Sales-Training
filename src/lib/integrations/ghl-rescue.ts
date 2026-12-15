@@ -31,6 +31,28 @@ export interface RescueCallReport {
   ghl_transcription: string; // "none" | "<n> chars" | "error: …"
   action: string; // what the rescue did with it
   call_id?: string;
+  /**
+   * Raw GHL message fields that explain WHY a call has no recording — which
+   * number/user dialed, the call source (web dialer vs mobile app vs
+   * power dialer), the provider's status and any attachments GHL did keep.
+   * Diagnostic only; compare a missing call against one that recorded.
+   */
+  raw?: Record<string, unknown>;
+}
+
+const RAW_SKIP_KEYS = new Set(["body", "id", "conversationId", "contactId", "locationId", "dateAdded", "messageType", "type", "direction", "status"]);
+
+/** Compact copy of a GHL call message's non-body fields for the rescue report. */
+export function rawCallFields(msg: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!msg || typeof msg !== "object") return out;
+  for (const [k, v] of Object.entries(msg)) {
+    if (RAW_SKIP_KEYS.has(k) || v == null) continue;
+    if (Array.isArray(v)) out[k] = v.length > 0 && typeof v[0] === "string" ? v.map((s) => String(s).slice(0, 120)) : `[${v.length}]`;
+    else if (typeof v === "object") out[k] = JSON.parse(JSON.stringify(v, (_k, val) => (typeof val === "string" ? val.slice(0, 120) : val)));
+    else out[k] = typeof v === "string" ? v.slice(0, 120) : v;
+  }
+  return out;
 }
 
 export interface RescueReport {
@@ -232,6 +254,7 @@ export async function rescueGhlContact(
         recording: "not probed",
         ghl_transcription: "not probed",
         action: "",
+        raw: rawCallFields(x),
       };
       report.calls.push(entry);
 
