@@ -126,6 +126,9 @@ export async function GET(req: NextRequest) {
     by_user: Array<{ user: string; calls: number; answered: number; talk_minutes: number; long_calls: number }>;
     long_calls: SweepResult["long_calls"];
     missing_in_app: SweepResult["missing_in_app"];
+    by_number?: SweepResult["by_number"];
+    /** GHL numbers whose every long call went missing — recording is probably off for them. */
+    suspect_numbers?: string[];
     error?: string;
   } = null;
   if (req.nextUrl.searchParams.get("ghl")) {
@@ -167,7 +170,14 @@ export async function GET(req: NextRequest) {
           missing_in_app: sw.missing_in_app.filter(
             (l) => new Date(sw.until).getTime() - new Date(l.started_at as string).getTime() > 45 * 60_000
           ),
+          by_number: sw.by_number,
+          suspect_numbers: sw.suspect_numbers ?? [],
         };
+        // A number only counts as suspect once one of its missing calls is
+        // old enough to be reported — otherwise a 10-minute-old call would
+        // flag a perfectly good number.
+        const reportedNumbers = new Set(ghl.missing_in_app.map((l) => (l.direction === "inbound" ? l.to_number : l.from_number)));
+        ghl.suspect_numbers = (ghl.suspect_numbers ?? []).filter((n) => reportedNumbers.has(n));
       } catch (err: any) {
         ghl = { scanned_conversations: 0, call_messages: 0, truncated: false, by_user: [], long_calls: [], missing_in_app: [], error: String(err?.message ?? err).slice(0, 200) };
       }
@@ -187,6 +197,9 @@ export async function GET(req: NextRequest) {
       : [
           `${stuckScoring.length} call(s) waiting on scoring, ${stuckTranscribing.length} waiting on transcription`,
           missed ? `${missed} long call(s) in GoHighLevel never reached the app` : null,
+          ghl?.suspect_numbers?.length
+            ? `call recording looks OFF for GHL number(s) ${ghl.suspect_numbers.join(", ")} — every long call dialed from them is missing; turn on Call Recording for those numbers in GoHighLevel phone settings`
+            : null,
           ghl?.error ? `GoHighLevel sweep failed: ${ghl.error}` : null,
         ].filter(Boolean).join("; ") + ".",
     scored_last_24h: recentScores?.length ?? 0,
