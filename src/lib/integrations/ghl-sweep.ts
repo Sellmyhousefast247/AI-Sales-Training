@@ -18,7 +18,21 @@ export interface SweepLongCall {
   status: string | null;
   started_at: string | null;
   seconds: number;
+  /** The GHL phone number the rep dialed from (outbound) / the seller rang (inbound). */
+  from_number: string | null;
+  to_number: string | null;
   in_app: null | { call_id: string; transcript_status: string | null; status: string | null; scored: boolean };
+  /** Filled for missing calls: the most likely reason the app never got it. */
+  hint?: string;
+}
+
+/** Per dialing-number tally of long calls: how many reached the app vs went missing. */
+export interface SweepNumberStats {
+  number: string;
+  users: string[];
+  long_calls: number;
+  in_app: number;
+  missing: number;
 }
 
 export interface SweepResult {
@@ -31,6 +45,63 @@ export interface SweepResult {
   users: Record<string, { name: string | null; calls: number; answered: number; total_seconds: number; long_calls: number }>;
   long_calls: SweepLongCall[];
   missing_in_app: SweepLongCall[];
+  /** Long calls grouped by the rep's dialing number (outbound calls only). */
+  by_number?: SweepNumberStats[];
+  /**
+   * Dialing numbers whose EVERY long call in the window went missing. Call
+   * recording in GoHighLevel is a per-number setting, so a number that never
+   * delivers a recording while others do almost always has it switched off
+   * (Dec 15: Lily's calls from two newer numbers had no audio; the one from
+   * her usual number did).
+   */
+  suspect_numbers?: string[];
+}
+
+/** Normalise a GHL phone field to E.164-ish text ("+1 915 455 3954" → "+19154553954"). */
+export function normalizePhone(v: unknown): string | null {
+  if (v == null) return null;
+  const s = String(v).replace(/[^\d+]/g, "");
+  return s.length >= 7 ? s : null;
+}
+
+/**
+ * Attribute missing long calls to dialing numbers. Pure; exported for tests.
+ * Only outbound calls carry the rep's number in `from`; inbound ones land on
+ * whichever number the seller rang, which still matters for recording.
+ */
+export function attributeMissingToNumbers(longCalls: SweepLongCall[]): {
+  by_number: SweepNumberStats[];
+  suspect_numbers: string[];
+} {
+  const stats = new Map<string, SweepNumberStats & { userSet: Set<string> }>();
+  const repNumber = (l: SweepLongCall) => (l.direction === "inbound" ? l.to_number : l.from_number);
+  for (const l of longCalls) {
+    const n = repNumber(l);
+    if (!n) continue;
+    const s = stats.get(n) ?? { number: n, users: [], long_calls: 0, in_app: 0, missing: 0, userSet: new Set<string>() };
+    s.long_calls++;
+    if (l.in_app) s.in_app++;
+    else s.missing++;
+    if (l.user_name) s.userSet.add(l.user_name);
+    stats.set(n, s);
+  }
+  const by_number = [...stats.values()]
+    .map(({ userSet, ...s }) => ({ ...s, users: [...userSet].sort() }))
+    .sort((a, b) => b.missing - a.missing || b.long_calls - a.long_calls);
+  const suspect_numbers = by_number.filter((s) => s.missing > 0 && s.in_app === 0).map((s) => s.number);
+  for (const l of longCalls) {
+    if (l.in_app) continue;
+    const n = repNumber(l);
+    const s = n ? stats.get(n) : undefined;
+    if (n && s && suspect_numbers.includes(n)) {
+      l.hint = `no recording from GHL number ${n} (${s.missing}/${s.long_calls} long calls from it missing) — call recording is probably OFF for that number in GoHighLevel phone settings`;
+    } else if (n && s) {
+      l.hint = `GHL number ${n} delivered ${s.in_app} other long call(s) fine — this one has no recording yet or was transferred; run the ghl-rescue for the contact`;
+    } else {
+      l.hint = "no dialing number on the GHL message — run the ghl-rescue for the contact";
+    }
+  }
+  return { by_number, suspect_numbers };
 }
 
 export async function sweepGhlCalls(
@@ -60,32 +131,40 @@ export async function sweepGhlCalls(
     for (const u of await listGhlUsers(opts)) userNames.set(u.id, u.name);
   } catch { /* names stay blank */ }
 
-  // Conversations whose LAST message is a call, newest first.
-  const convs: any[] = [];
-  let after: number | null = null;
-  for (let page = 0; page < 12; page++) {
-    if (Date.now() > deadline) { res.truncated = true; break; }
-    const qs = `locationId=${encodeURIComponent(opts.locationId)}&limit=100&lastMessageType=TYPE_CALL&sortBy=last_message_date&sort=desc${after ? `&startAfterDate=${after}` : ""}`;
-    const s: any = await ghlJson(opts, `/conversations/search?${qs}`, "2021-04-15");
-    const batch: any[] = s?.conversations ?? [];
-    if (batch.length === 0) break;
-    convs.push(...batch);
-    const oldest = Number(batch[batch.length - 1]?.lastMessageDate ?? 0);
-    if (!oldest || oldest < sinceMs) break;
-    after = oldest;
-  }
+  // Pass 1: conversations whose LAST message is a call, newest first (cheap,
+  // catches most). Pass 2: every recently-active conversation, so a long call
+  // followed by a later SMS (Ava's follow-up text, say) no longer drops out
+  // of the report — the Dec 8 blind spot. Pass 2 only spends leftover time.
+  const listConversations = async (filterCalls: boolean): Promise<any[]> => {
+    const out: any[] = [];
+    let after: number | null = null;
+    for (let page = 0; page < 12; page++) {
+      if (Date.now() > deadline) { res.truncated = true; break; }
+      const qs = `locationId=${encodeURIComponent(opts.locationId)}&limit=100${filterCalls ? "&lastMessageType=TYPE_CALL" : ""}&sortBy=last_message_date&sort=desc${after ? `&startAfterDate=${after}` : ""}`;
+      const s: any = await ghlJson(opts, `/conversations/search?${qs}`, "2021-04-15");
+      const batch: any[] = s?.conversations ?? [];
+      if (batch.length === 0) break;
+      out.push(...batch);
+      const oldest = Number(batch[batch.length - 1]?.lastMessageDate ?? 0);
+      if (!oldest || oldest < sinceMs) break;
+      after = oldest;
+    }
+    return out;
+  };
+  const convs = await listConversations(true);
+  const scannedConvIds = new Set<string>();
 
   const seen = new Set<string>();
-  for (const c of convs) {
-    if (Date.now() > deadline) { res.truncated = true; break; }
-    const last = Number(c.lastMessageDate ?? 0);
-    if (last && last < sinceMs) break;
+  const scanConversation = async (c: any) => {
+    const convId = String(c.id ?? "");
+    if (!convId || scannedConvIds.has(convId)) return;
+    scannedConvIds.add(convId);
     res.scanned_conversations++;
     let msgs: any[] = [];
     try {
       const m: any = await ghlJson(opts, `/conversations/${c.id}/messages?limit=40&type=TYPE_CALL`, "2021-04-15");
       msgs = m?.messages?.messages ?? m?.messages ?? [];
-    } catch { continue; }
+    } catch { return; }
     for (const x of msgs) {
       if (!String(x.messageType ?? x.type ?? "").toUpperCase().includes("CALL")) continue;
       const id = String(x.id ?? "");
@@ -113,10 +192,31 @@ export async function sweepGhlCalls(
           status: x.status ?? null,
           started_at: new Date(t).toISOString(),
           seconds,
+          from_number: normalizePhone(x.from),
+          to_number: normalizePhone(x.to),
           in_app: null,
         });
       }
     }
+  };
+
+  for (const c of convs) {
+    if (Date.now() > deadline) { res.truncated = true; break; }
+    const last = Number(c.lastMessageDate ?? 0);
+    if (last && last < sinceMs) break;
+    await scanConversation(c);
+  }
+  // Pass 2 (leftover time only): conversations whose last message is NOT a
+  // call. Skipped silently when pass 1 already used the budget.
+  if (Date.now() < deadline) {
+    try {
+      for (const c of await listConversations(false)) {
+        if (Date.now() > deadline) { res.truncated = true; break; }
+        const last = Number(c.lastMessageDate ?? 0);
+        if (last && last < sinceMs) break;
+        await scanConversation(c);
+      }
+    } catch { /* pass 1 results stand */ }
   }
 
   // Cross-check every long call against the app (by GHL message id, then by
@@ -149,6 +249,9 @@ export async function sweepGhlCalls(
         res.missing_in_app.push(l);
       }
     }
+    const attributed = attributeMissingToNumbers(res.long_calls);
+    res.by_number = attributed.by_number;
+    res.suspect_numbers = attributed.suspect_numbers;
   }
   res.long_calls.sort((a, b) => String(b.started_at).localeCompare(String(a.started_at)));
   return res;
